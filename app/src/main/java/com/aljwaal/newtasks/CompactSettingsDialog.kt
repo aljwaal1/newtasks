@@ -50,6 +50,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -396,6 +397,11 @@ private fun AlarmSettingsContent(
             onClick = { onMode(item) }
         )
     }
+    Text(
+        text = "يتبع الصوت مستوى المنبّه في أندرويد، وليس صوت الوسائط. عند كتم المنبّه يبقى الاهتزاز متاحًا بحسب إعدادات الجهاز.",
+        style = MaterialTheme.typography.bodySmall,
+        color = Color(0xFF475569)
+    )
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         CompactAction(
             Icons.Default.Alarm,

@@ -20,7 +20,7 @@ import kotlin.math.sin
 
 /**
  * مشغل تنبيه واحد وآمن لكل التطبيق.
- * يولد الصوت محليًا عبر AudioTrack ويختار مسارًا مسموعًا بدل الالتزام بمسار صامت.
+ * يولد الصوت محليًا عبر AudioTrack ويترك التحكم بمستوى صوت المنبّه لنظام أندرويد.
  */
 object AlarmPlayer {
     private const val SAMPLE_RATE = 16_000
@@ -35,16 +35,6 @@ object AlarmPlayer {
     private var focusRequest: Any? = null
     private var active = false
     private var sessionId = 0L
-
-    private data class AudioRoute(
-        val stream: Int,
-        val name: String,
-        val volume: Int,
-        val maximum: Int
-    ) {
-        val ratio: Double
-            get() = if (maximum <= 0) 0.0 else volume.toDouble() / maximum.toDouble()
-    }
 
     fun maxDurationMillis(context: Context): Long =
         maxDurationMillis(AppPreferences.alarmSoundMode(context.applicationContext))
@@ -63,43 +53,40 @@ object AlarmPlayer {
 
         val appContext = context.applicationContext
         val mode = AppPreferences.alarmSoundMode(appContext)
-        val route = resolveAudioRoute(appContext)
         active = true
         sessionId++
         val currentSession = sessionId
 
         runCatching {
-            logAudioState(appContext, mode, route)
-            startVibration(appContext, mode)
-
-            when (mode) {
-                AlarmSoundMode.VIBRATE_ONLY -> {
-                    AppLog.write(appContext, "ALARM_ALERT_STARTED", "mode=vibrate_only")
-                }
-
-                AlarmSoundMode.GENTLE_ONCE -> {
-                    requestAudioFocus(appContext, route.stream)
-                    startGeneratedTone(
-                        context = appContext,
-                        samples = gentleSamples(),
-                        looping = false,
-                        volume = 0.58f,
-                        mode = mode,
-                        route = route
+            val result = AlarmAlertPolicy.dispatch(
+                mode = mode,
+                readStream = { stream ->
+                    val manager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    AlarmStreamVolume(manager.getStreamVolume(stream), manager.isStreamMute(stream))
+                },
+                vibrate = { startVibration(appContext, mode) },
+                play = {
+                    val looping = mode == AlarmSoundMode.NORMAL_ALARM
+                    requestAudioFocus(appContext)
+                    audioTrack = createAndPlayTrack(
+                        samples = if (looping) normalAlarmSamples() else gentleSamples(),
+                        looping = looping,
+                        volume = if (looping) 0.88f else 0.58f
                     )
+                    AppLog.write(appContext, "SOUND_STARTED", "engine=AudioTrack mode=${mode.storageValue} route=alarm looping=$looping")
                 }
-
-                AlarmSoundMode.NORMAL_ALARM -> {
-                    requestAudioFocus(appContext, route.stream)
-                    startGeneratedTone(
-                        context = appContext,
-                        samples = normalAlarmSamples(),
-                        looping = true,
-                        volume = 0.88f,
-                        mode = mode,
-                        route = route
-                    )
+            )
+            when (result.audioStatus) {
+                AlarmAudioStatus.SYSTEM_MUTED ->
+                    AppLog.write(appContext, "ALARM_SOUND_MUTED_BY_DEVICE", "stream=alarm")
+                AlarmAudioStatus.FAILED -> {
+                    releaseAudioFocus()
+                    AppLog.write(appContext, "ALARM_SOUND_FAILED", result.audioFailure?.javaClass?.simpleName.orEmpty())
                 }
+                else -> Unit
+            }
+            result.vibrationFailure?.let {
+                AppLog.write(appContext, "ALARM_VIBRATION_FAILED", it.javaClass.simpleName)
             }
 
             scheduleAutoStop(
@@ -110,7 +97,7 @@ object AlarmPlayer {
             AppLog.write(
                 appContext,
                 "ALARM_ALERT_MODE_STARTED",
-                "mode=${mode.storageValue} maxDuration=${maxDurationMillis(mode)} route=${route.name}"
+                "mode=${mode.storageValue} maxDuration=${maxDurationMillis(mode)} audio=${result.audioStatus}"
             )
         }.onFailure { error ->
             AppLog.write(
@@ -122,62 +109,10 @@ object AlarmPlayer {
         }
     }
 
-    private fun startGeneratedTone(
-        context: Context,
-        samples: ShortArray,
-        looping: Boolean,
-        volume: Float,
-        mode: AlarmSoundMode,
-        route: AudioRoute
-    ) {
-        val routes = buildList {
-            add(route)
-            if (route.stream != AudioManager.STREAM_MUSIC) {
-                val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                val mediaVolume = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                val mediaMax = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                if (mediaVolume > 0) {
-                    add(AudioRoute(AudioManager.STREAM_MUSIC, "media_fallback", mediaVolume, mediaMax))
-                }
-            }
-        }
-
-        var lastError: Throwable? = null
-        routes.distinctBy { it.stream }.forEach { candidate ->
-            val result = runCatching {
-                createAndPlayTrack(
-                    samples = samples,
-                    looping = looping,
-                    volume = volume,
-                    stream = candidate.stream
-                )
-            }
-            result.onSuccess { track ->
-                audioTrack = track
-                AppLog.write(
-                    context,
-                    "SOUND_STARTED",
-                    "engine=AudioTrack mode=${mode.storageValue} route=${candidate.name} stream=${candidate.stream} looping=$looping samples=${samples.size} volume=$volume"
-                )
-                return
-            }.onFailure { error ->
-                lastError = error
-                AppLog.write(
-                    context,
-                    "SOUND_ROUTE_FAILED",
-                    "route=${candidate.name} ${error.javaClass.simpleName}: ${error.message}"
-                )
-            }
-        }
-
-        throw lastError ?: IllegalStateException("No audible AudioTrack route available")
-    }
-
     private fun createAndPlayTrack(
         samples: ShortArray,
         looping: Boolean,
-        volume: Float,
-        stream: Int
+        volume: Float
     ): AudioTrack {
         val requiredBytes = samples.size * Short.SIZE_BYTES
         val minimumBytes = AudioTrack.getMinBufferSize(
@@ -187,37 +122,47 @@ object AlarmPlayer {
         ).coerceAtLeast(0)
         val bufferBytes = max(requiredBytes, minimumBytes)
 
-        @Suppress("DEPRECATION")
-        val track = AudioTrack(
-            stream,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            bufferBytes,
-            AudioTrack.MODE_STATIC
-        )
-
-        check(track.state == AudioTrack.STATE_INITIALIZED) {
-            "AudioTrack initialization failed for stream=$stream"
-        }
-
-        val written = track.write(samples, 0, samples.size)
-        check(written > 0) { "AudioTrack write failed: $written" }
-
-        track.setVolume(volume.coerceIn(0f, 1f))
-        if (looping) {
-            val loopResult = track.setLoopPoints(0, written, -1)
-            check(loopResult == AudioTrack.SUCCESS) {
-                "AudioTrack loop setup failed: $loopResult"
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(alarmAudioAttributes())
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setSampleRate(SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .build()
+            )
+            .setBufferSizeInBytes(bufferBytes)
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .build()
+        try {
+            check(track.state == AudioTrack.STATE_INITIALIZED) {
+                "Alarm AudioTrack initialization failed"
             }
+            val written = track.write(samples, 0, samples.size)
+            check(written == samples.size) { "Alarm AudioTrack could not write complete sound" }
+            check(track.setVolume(volume.coerceIn(0f, 1f)) == AudioTrack.SUCCESS) {
+                "Alarm AudioTrack volume setup failed"
+            }
+            if (looping) {
+                check(track.setLoopPoints(0, written, -1) == AudioTrack.SUCCESS) {
+                    "Alarm AudioTrack loop setup failed"
+                }
+            }
+            track.play()
+            check(track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                "Alarm AudioTrack did not enter playing state"
+            }
+            return track
+        } catch (error: Throwable) {
+            runCatching { track.release() }
+            throw error
         }
-
-        track.play()
-        check(track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-            "AudioTrack did not enter playing state"
-        }
-        return track
     }
+
+    private fun alarmAudioAttributes(): AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ALARM)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
 
     private fun gentleSamples(): ShortArray {
         val durationSeconds = 1.10
@@ -272,54 +217,6 @@ object AlarmPlayer {
     private fun pcm16(value: Double): Short =
         (value.coerceIn(-1.0, 1.0) * Short.MAX_VALUE).toInt().toShort()
 
-    private fun resolveAudioRoute(context: Context): AudioRoute {
-        val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val candidates = listOf(
-            AudioRoute(
-                AudioManager.STREAM_ALARM,
-                "alarm",
-                manager.getStreamVolume(AudioManager.STREAM_ALARM),
-                manager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-            ),
-            AudioRoute(
-                AudioManager.STREAM_NOTIFICATION,
-                "notification",
-                manager.getStreamVolume(AudioManager.STREAM_NOTIFICATION),
-                manager.getStreamMaxVolume(AudioManager.STREAM_NOTIFICATION)
-            ),
-            AudioRoute(
-                AudioManager.STREAM_MUSIC,
-                "media",
-                manager.getStreamVolume(AudioManager.STREAM_MUSIC),
-                manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            )
-        )
-        return candidates.filter { it.volume > 0 }
-            .maxByOrNull { it.ratio }
-            ?: candidates.first()
-    }
-
-    private fun logAudioState(context: Context, mode: AlarmSoundMode, route: AudioRoute) {
-        val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val alarm = manager.getStreamVolume(AudioManager.STREAM_ALARM)
-        val alarmMax = manager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-        val notification = manager.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
-        val notificationMax = manager.getStreamMaxVolume(AudioManager.STREAM_NOTIFICATION)
-        val media = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val mediaMax = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        val allMuted = alarm <= 0 && notification <= 0 && media <= 0
-        AppLog.write(
-            context,
-            "ALARM_AUDIO_STATE",
-            "mode=${mode.storageValue} chosen=${route.name}:${route.volume}/${route.maximum} alarm=$alarm/$alarmMax notification=$notification/$notificationMax media=$media/$mediaMax allMuted=$allMuted ringerMode=${manager.ringerMode}"
-        )
-        if (allMuted && mode != AlarmSoundMode.VIBRATE_ONLY) {
-            AppLog.write(context, "ALARM_SOUND_MUTED_BY_DEVICE", "allSoundStreams=0")
-        } else if (route.stream != AudioManager.STREAM_ALARM && mode != AlarmSoundMode.VIBRATE_ONLY) {
-            AppLog.write(context, "ALARM_SOUND_FALLBACK_ROUTE", "chosen=${route.name}")
-        }
-    }
-
     private fun scheduleAutoStop(
         context: Context,
         currentSession: Long,
@@ -366,25 +263,16 @@ object AlarmPlayer {
         )
     }
 
-    private fun requestAudioFocus(context: Context, stream: Int) {
+    private fun requestAudioFocus(context: Context) {
         runCatching {
             audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val usage = if (stream == AudioManager.STREAM_ALARM) {
-                    AudioAttributes.USAGE_ALARM
-                } else {
-                    AudioAttributes.USAGE_NOTIFICATION_EVENT
-                }
-                val attributes = AudioAttributes.Builder()
-                    .setUsage(usage)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-                focusRequest = Api26.requestAudioFocus(audioManager, attributes)
+                focusRequest = Api26.requestAudioFocus(audioManager, alarmAudioAttributes())
             } else {
                 @Suppress("DEPRECATION")
                 audioManager?.requestAudioFocus(
                     legacyFocusListener,
-                    stream,
+                    AudioManager.STREAM_ALARM,
                     AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
                 )
             }
@@ -411,6 +299,11 @@ object AlarmPlayer {
         runCatching { vibrator?.cancel() }
         vibrator = null
 
+        releaseAudioFocus()
+        AppLog.write(context, "ALARM_PLAYER_STOPPED", "reason=$reason")
+    }
+
+    private fun releaseAudioFocus() {
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Api26.abandonAudioFocus(audioManager, focusRequest)
@@ -421,7 +314,6 @@ object AlarmPlayer {
         }
         focusRequest = null
         audioManager = null
-        AppLog.write(context, "ALARM_PLAYER_STOPPED", "reason=$reason")
     }
 
     @RequiresApi(Build.VERSION_CODES.O)

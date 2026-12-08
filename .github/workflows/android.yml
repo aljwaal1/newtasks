@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-java@v4
         with:
@@ -35,11 +36,11 @@ jobs:
         with:
           gradle-version: '8.13'
 
-      - name: Lint and build universal debug APK
+      - name: Test, lint and build universal debug APK
         shell: bash
         run: |
           set +e
-          gradle :app:lintDebug :app:assembleDebug --stacktrace --console=plain > gradle-build.log 2>&1
+          gradle :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --stacktrace --console=plain > gradle-build.log 2>&1
           status=$?
           if [ "$status" -ne 0 ]; then
             echo "===== ANDROID CHECK FAILURE — LAST 240 LINES ====="
@@ -77,8 +78,18 @@ jobs:
             SmartTasks-1.3.6-Universal.apk
             SmartTasks-1.3.6-Universal.apk.sha256
 
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: smart-tasks-universal-android6plus-v1.3.6
+
       - name: Publish direct GitHub download
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.3.6-test
